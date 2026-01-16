@@ -1,122 +1,147 @@
-#![feature(mpmc_channel)]
 #![feature(current_thread_id)]
 
-use std::{thread::JoinHandle, time::Instant};
-
-static mut CPU_CORES: usize = 1;
+use std::{
+    env::args,
+    sync::{Arc, RwLock},
+    thread::{self, JoinHandle},
+    time::Instant,
+};
 
 trait Prime {
     fn is_prime(self) -> bool;
+    fn is_prime2(self) -> bool;
+    fn is_prime_multi(self, chunk_size: Option<u128>, cpus: Option<u128>) -> bool;
 }
 
 impl Prime for u128 {
     fn is_prime(self) -> bool {
         let num = self;
+        if num <= 1 {
+            false
+        } else {
+            let mut i = 2;
+            while i * i <= num {
+                if num % i == 0 {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+
+    fn is_prime2(self) -> bool {
+        let num = self;
         match num {
             0 | 1 => false,
-            2 => true,
             num => {
-                let (tx, rx) = std::sync::mpmc::sync_channel::<bool>(1);
-                let root = (num as f32).sqrt().trunc() as u128;
-                let cpus = unsafe { CPU_CORES } as u128;
-                let chunk_size: u128 = root / cpus;
-                let start = Instant::now();
-
-                let handles = (0..cpus)
-                    .map(|iter| {
-                        let rx = rx.clone();
-                        let tx = tx.clone();
-                        std::thread::spawn(move || {
-                            let start = Instant::now();
-                            let thread_id = std::thread::current_id();
-                            let mut i = 3.max(chunk_size * iter);
-                            let end = chunk_size * (iter + 1);
-                            let mut iterations: u128 = 1;
-
-                            println!("[{:?}] Starting loop for {} to {}", thread_id, i, end);
-                            while i <= end && i * i <= num {
-                                if rx.is_full() {
-                                    println!("[{:?}] Loop is aborting.", thread_id);
-                                    return;
-                                }
-
-                                if num % i == 0 {
-                                    let duration = start.elapsed();
-                                    println!(
-                                        "[{:?}] Loop finished with - false. {:?} ({:.3}/s)",
-                                        thread_id,
-                                        duration,
-                                        (iterations as f32 / duration.as_secs_f32())
-                                    );
-                                    return tx.send(false).unwrap();
-                                }
-                                i += 1;
-                                iterations += 1;
-                            }
-
-                            let duration = start.elapsed();
-                            println!(
-                                "[{:?}] Loop finished with - true. {:?} ({:.3}/sec)",
-                                thread_id,
-                                duration,
-                                (iterations as f32 / duration.as_secs_f32())
-                            );
-                        })
-                    })
-                    .collect::<Vec<JoinHandle<()>>>();
-
-                for handle in handles {
-                    if let Err(e) = handle.join() {
-                        eprintln!("Error joining handle: {:?}", e.downcast_ref::<&str>());
+                let mut i = 2;
+                while i * i <= num {
+                    if num % i == 0 {
+                        return false;
                     }
+                    i += 1;
                 }
-
-                let res = if rx.is_full() {
-                    match rx.recv() {
-                        Ok(res) => res,
-                        Err(e) => {
-                            eprintln!("Error: {:?}", e);
-                            true
-                        }
-                    }
-                } else {
-                    true
-                };
-                let duration = start.elapsed();
-                println!(
-                    r"Finished checking if {} was prime:
-    > Square Root: {}
-    > Duration: {:?}
-    > Chunk Size: {}
-    > CPUS: {}
-    > Iterations / Second: {:.4}",
-                    num,
-                    root,
-                    duration,
-                    chunk_size,
-                    cpus,
-                    (root as f32 / duration.as_secs_f32())
-                );
-                res
+                true
             }
+        }
+    }
+
+    fn is_prime_multi(self, chunk_size: Option<u128>, cpus: Option<u128>) -> bool {
+        let num = self;
+        if num <= 1 {
+            false
+        } else if num == 2 {
+            true
+        } else {
+            let mut handles: Vec<JoinHandle<bool>> = Vec::new();
+            let done = Arc::new(RwLock::new(false));
+            let root = (num as f32).sqrt().ceil() as u128;
+            let cpus = cpus.unwrap_or(5);
+
+            let start = Instant::now();
+            let chunk_size: u128 = (root / cpus).max(chunk_size.unwrap_or(200));
+            println!("Cpus: {}, Root: {}", cpus, root);
+            println!("Chunk size: {} - {}", (root / cpus), chunk_size);
+
+            for i in 0..cpus {
+                let min = (chunk_size * i).max(2);
+                if min > root {
+                    break;
+                }
+                let max = chunk_size * (i + 1);
+                let done = done.clone();
+
+                handles.push(thread::spawn(move || {
+                    let id = thread::current_id();
+                    if cfg!(feature = "tracing") {
+                        println!(
+                            "[{:?}] Starting thread looking for {}: m: {}, max: {}, root: {}, chunk_size: {}",
+                            id, num, min, max, root, chunk_size
+                        );
+                    }
+                    let mut i = min;
+                    loop {
+                        if i * i > num || i > max {
+                            if cfg!(feature = "tracing") {
+                                println!("[{:?}] Thread done with true",  id);
+                            }
+                            return true;
+                        }
+                        if *done.read().unwrap() {
+                            if cfg!(feature = "tracing") {
+                                println!("[{:?}] Thread aborting", id);
+                            }
+                            return true;
+                        }
+                        if num % i == 0 {
+                            *(done.write().unwrap()) = true;
+                            if cfg!(feature = "tracing") {
+                                println!("[{:?}] Thread done with false", id);
+                            }
+                            return false;
+                        }
+                        i += 1;
+                    }
+                }));
+            }
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            if cfg!(feature = "tracing") {
+                let duration = start.elapsed();
+                println!("Completed checking {}: {:?}", num, duration);
+            }
+            !results.iter().any(|res| *res == false)
         }
     }
 }
 
 fn main() {
-    println!("Hello, world!");
-    unsafe {
-        CPU_CORES = std::thread::available_parallelism()
-            .expect("We failed to get CPU count ????")
-            .get();
-    }
-    println!("Running paralell with {} CPUs", unsafe { CPU_CORES });
+    let _max = if let Some(input) = args().nth(1) {
+        input.parse().unwrap()
+    } else {
+        10_000
+    };
+    let chunk_size = if let Some(input) = args().nth(2) {
+        input.parse().unwrap()
+    } else {
+        100
+    };
+    let cpus = if let Some(input) = args().nth(3) {
+        let cpus: u128 = input.parse().unwrap();
+        cpus.min(std::thread::available_parallelism().unwrap().get() as u128)
+    } else {
+        1
+    };
     let nums: [u128; _] = [
         29_996_224_275_833,
-        18_446_744_073_709_551_557,
         18_446_744_073_709_551_615,
+        18_446_744_073_709_551_557,
     ];
     nums.iter().for_each(|n| {
-        println!("{} is prime? {}", n, n.is_prime());
+        println!(
+            "{} is prime? {}",
+            n,
+            n.is_prime_multi(Some(chunk_size), Some(cpus))
+        );
     });
 }
