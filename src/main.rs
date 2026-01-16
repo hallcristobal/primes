@@ -56,13 +56,16 @@ impl Prime for u128 {
         } else {
             let mut handles: Vec<JoinHandle<bool>> = Vec::new();
             let done = Arc::new(RwLock::new(false));
+            // u128::MAX can fit in an f32 with 0 precision, so no fear here of that.
             let root = (num as f32).sqrt().ceil() as u128;
             let cpus = cpus.unwrap_or(5);
 
             let start = Instant::now();
             let chunk_size: u128 = (root / cpus).max(chunk_size.unwrap_or(200));
-            println!("Cpus: {}, Root: {}", cpus, root);
-            println!("Chunk size: {} - {}", (root / cpus), chunk_size);
+            if cfg!(feature = "tracing") {
+                println!("Cpus: {}, Root: {}", cpus, root);
+                println!("Chunk size: {} - {}", (root / cpus), chunk_size);
+            }
 
             for i in 0..cpus {
                 let min = (chunk_size * i).max(2);
@@ -133,9 +136,9 @@ fn main() {
         1
     };
     let nums: [u128; _] = [
-        29_996_224_275_833,
-        18_446_744_073_709_551_615,
-        18_446_744_073_709_551_557,
+        29_996_224_275_833,         // 1_000_000_000_000'th prime
+        18_446_744_073_709_551_615, // MAX u64
+        18_446_744_073_709_551_557, // First prime under MAX u64 - On my machine this took 242s
     ];
     nums.iter().for_each(|n| {
         println!(
